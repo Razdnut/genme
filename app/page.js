@@ -6,6 +6,9 @@ import { useDebouncedState } from '@/lib/hooks'
 import SettingsModal from '@/components/SettingsModal'
 import GeneratorForm from '@/components/GeneratorForm'
 import LivePreview from '@/components/LivePreview'
+import { fetchRepoContent } from '@/lib/github'
+import { streamLLMResponse } from '@/lib/llm'
+import { sanitizeSecret, validateCustomEndpoint } from '@/lib/utils'
 
 const DEFAULT_SETTINGS = {
   provider: 'openai',
@@ -58,6 +61,33 @@ const loadStoredSettings = () => {
   }
 }
 
+const ALLOWED_STYLES = ['light', 'simple', 'normal', 'medium', 'deep']
+const MAX_PROJECT_DETAILS_LENGTH = 2000
+const normalizeStyle = (style) => (ALLOWED_STYLES.includes(style) ? style : 'normal')
+
+const sanitizeProjectDetails = (details) => {
+    if (!details) return ''
+    const trimmed = details
+        .toString()
+        .replace(/[\u0000-\u001F\u007F]/g, '')
+        .trim()
+
+    return trimmed.slice(0, MAX_PROJECT_DETAILS_LENGTH)
+}
+
+const isValidGithubUrl = (rawUrl) => {
+  if (!rawUrl) return false
+  try {
+    const parsed = new URL(rawUrl)
+    const hostname = parsed.hostname.replace(/^www\./, '')
+    if (hostname !== 'github.com' || parsed.protocol !== 'https:') return false
+    const parts = parsed.pathname.replace(/\/+$/, '').split('/').filter(Boolean)
+    return parts.length >= 2
+  } catch {
+    return false
+  }
+}
+
 /**
  * Main page layout orchestrating settings, form submission, and live README preview.
  */
@@ -84,43 +114,108 @@ export default function Home() {
     setIsSettingsOpen(false)
   }
 
-  const handleGenerate = async ({ url, style, projectDetails }) => {
+  const handleGenerate = async ({ url: rawUrl, style: rawStyle, projectDetails: rawProjectDetails }) => {
     const safeSettings = sanitizeSettings(apiSettings)
 
     setIsGenerating(true)
     setGeneratedContent('', true)
 
     try {
-      const response = await fetch('/api/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url,
-          style,
-          projectDetails,
-          apiKey: safeSettings.apiKey,
-          provider: safeSettings.provider,
-          customEndpoint: safeSettings.customEndpoint,
-          githubToken: safeSettings.githubToken
-        })
-      })
+        const url = rawUrl?.trim()
+        if (!url || url.length > 2048) {
+            throw new Error('Missing URL or URL is too long')
+        }
 
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.error || `Generation failed with status ${response.status}`);
-      }
+        let apiKey
+        try {
+            apiKey = sanitizeSecret(safeSettings?.apiKey, 'API key')
+        } catch (error) {
+            throw new Error(error.message)
+        }
 
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let accumulatedContent = ''
+        if (!apiKey) {
+            throw new Error('Missing API Key')
+        }
 
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const text = decoder.decode(value)
-        accumulatedContent += text
-        setGeneratedContent(accumulatedContent)
-      }
+        if (!isValidGithubUrl(url)) {
+            throw new Error('Please provide a valid GitHub repository URL.')
+        }
+
+        const provider = safeSettings?.provider || 'openai'
+        const style = normalizeStyle(rawStyle)
+        const projectDetails = sanitizeProjectDetails(rawProjectDetails)
+
+        let githubToken = ''
+        try {
+            githubToken = sanitizeSecret(safeSettings?.githubToken, 'GitHub token')
+        } catch (error) {
+            throw new Error(error.message)
+        }
+
+        let customEndpoint = ''
+        if (provider === 'openrouter') {
+            try {
+                customEndpoint = validateCustomEndpoint(safeSettings?.customEndpoint?.trim())
+            } catch (error) {
+                throw new Error(error.message)
+            }
+        }
+
+        // 1. Fetch Repo Content
+        let repoData
+        try {
+            repoData = await fetchRepoContent(url, githubToken)
+        } catch (error) {
+            console.error('GitHub fetch error:', error?.message || error)
+            throw new Error('Unable to fetch repository data. Verify the URL and GitHub token.')
+        }
+
+        // 2. Construct Prompt
+        const fileContext = repoData.files.map(f => `File: ${f.path}\n\`\`\`\n${f.content}\n\`\`\``).join('\n\n')
+
+        const stylePrompts = {
+            light: "Keep it brief and concise. Focus on what it does and how to run it.",
+            simple: "Simple language, easy to understand. Good for beginners.",
+            normal: "Standard professional README. Installation, Usage, Features.",
+            medium: "Detailed. Include configuration, API reference if applicable, and contributing.",
+            deep: "Extremely comprehensive. Deep dive into architecture, design choices, full API docs, testing, and deployment."
+        }
+
+        const projectDetailsPrompt = projectDetails ? `
+        Additional project details provided by the user:
+        ${projectDetails}
+        ` : '';
+
+        const prompt = `
+      Generate a ${style} README.md for the following GitHub repository: ${repoData.owner}/${repoData.repo}.
+      Description: ${repoData.description}
+      ${projectDetailsPrompt}
+
+      Here are the contents of some key files:
+      ${fileContext}
+
+      Requirements:
+      - Use the "${style}" style: ${stylePrompts[style] || stylePrompts.normal}
+      - Use proper Markdown formatting.
+      - Include badges if possible.
+      - Make it look professional and polished.
+      - Use the file contents only for context; do not repeat them verbatim in the output.
+    `
+
+        // 3. Stream Response
+        const stream = await streamLLMResponse(prompt, apiKey, provider, customEndpoint)
+
+        const reader = stream.getReader()
+        const decoder = new TextDecoder()
+        let accumulatedContent = ''
+
+        while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            const text = decoder.decode(value)
+            accumulatedContent += text
+            setGeneratedContent(accumulatedContent)
+        }
 
     } catch (error) {
       console.error('Generation error details:', error)
